@@ -40,6 +40,11 @@ struct XunaThemePalette {
   static constexpr uint16_t kDefaultShadow = 0x5BEAu;     // #5F7F52
   static constexpr uint16_t kDefaultOutline = 0x18E3u;    // #1E1E1E
 
+  static XunaColorThemeId fromIndex(uint8_t idx) {
+    return idx < kXunaColorThemeCount ? static_cast<XunaColorThemeId>(idx)
+                                      : XunaColorThemeId::GreenEdition;
+  }
+
   static XunaColorThemeRoles rolesFor(XunaColorThemeId theme) {
     switch (theme) {
       case XunaColorThemeId::GreenEdition:
