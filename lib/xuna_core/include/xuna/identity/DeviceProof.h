@@ -96,8 +96,15 @@ class ProofService {
   bool keyShown_=false;
  public:
   // Returns false (and keeps the current proof) while one is pending or awaiting button confirmation.
+  // Exception (ADR-0020 F3-M3): a valid 40-byte BLE Stop request preempts AwaitingConfirm immediately.
   bool accept(const uint8_t* bytes,size_t size){
-    if(status_==ProofStatus::Pending||status_==ProofStatus::AwaitingConfirm)return false;
+    const bool isStopPreempt=status_==ProofStatus::AwaitingConfirm&&bytes&&
+                             size==DeviceProof::kRequestSize&&bytes[0]==1&&
+                             bytes[1]==DeviceProof::kRequestSize&&
+                             bytes[2]==static_cast<uint8_t>(ProofPurpose::Stop)&&
+                             bytes[3]==0&&IdentityRecord::get32(bytes+4)!=0;
+    if(status_==ProofStatus::Pending||(status_==ProofStatus::AwaitingConfirm&&!isStopPreempt))
+      return false;
     std::memset(signature_,0,sizeof(signature_));
     std::memset(targetHash_,0,sizeof(targetHash_));
     std::memset(shortCode_,0,sizeof(shortCode_));

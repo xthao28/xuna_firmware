@@ -176,10 +176,28 @@ void stop_proof_signs_immediately_and_preempts_awaiting_confirm(){
   TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofPurpose::Stop),out[2]);
   TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofStatus::Ok),out[3]);
 }
+void ble_stop_proof_preempts_awaiting_confirm(){
+  ProofService service;FakeSigner signer;const IdentityRecord id=identity();
+  uint8_t target[32],req72[72],stopReq[40],out[141];
+  for(unsigned i=0;i<32;++i)target[i]=uint8_t(0x80+i);
+  approveRequest(req72,17,target);
+  TEST_ASSERT_TRUE(service.accept(req72,72));
+  TEST_ASSERT_EQUAL(ProofStatus::AwaitingConfirm,service.status());
+  request(stopReq,uint8_t(ProofPurpose::Stop),18);
+  TEST_ASSERT_TRUE(service.accept(stopReq,40));
+  TEST_ASSERT_EQUAL(ProofStatus::Pending,service.status());
+  TEST_ASSERT_TRUE(service.poll(&id,38,signer));
+  TEST_ASSERT_EQUAL(ProofStatus::Ok,service.status());
+  service.encode(signer,out);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofPurpose::Stop),out[2]);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofStatus::Ok),out[3]);
+  TEST_ASSERT_EQUAL_UINT32(18,IdentityRecord::get32(out+4));
+}
 void setUp(){} void tearDown(){}
 int main(){UNITY_BEGIN();RUN_TEST(sha256_vectors);RUN_TEST(golden_message_matches_backend);RUN_TEST(bind_proof_signs_own_key);
 RUN_TEST(rejects_bad_requests_without_signing);RUN_TEST(not_ready_and_failure_expose_no_signature);
 RUN_TEST(golden_approve_and_stop_match_backend_and_mobile);
 RUN_TEST(approve_proof_blocks_blind_signing_until_button_confirm);
 RUN_TEST(approve_reject_and_bad_sizes_never_sign);
-RUN_TEST(stop_proof_signs_immediately_and_preempts_awaiting_confirm);return UNITY_END();}
+RUN_TEST(stop_proof_signs_immediately_and_preempts_awaiting_confirm);
+RUN_TEST(ble_stop_proof_preempts_awaiting_confirm);return UNITY_END();}

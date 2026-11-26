@@ -27,8 +27,13 @@ class BleManager {
 #else
   struct Packet { uint8_t bytes[16];size_t size;uint32_t session; };
 #endif
-  struct ProofPacket { uint8_t bytes[DeviceProof::kRequestSize];size_t size;uint32_t session; };
+  struct ProofPacket { uint8_t bytes[DeviceProof::kApproveRequestSize];size_t size;uint32_t session; };
   struct SpeechPacket { uint8_t bytes[SpeechTextAssembler::kMaxFrame];size_t size;uint32_t session; };
+  static constexpr uint32_t kProofConfirmTimeoutMs = 60000;
+  static constexpr uint32_t kProofBubbleRefreshMs = 4000;
+  bool proofPromptPending_ = false;
+  uint32_t proofAwaitingSince_ = 0;
+  uint32_t proofBubbleRefreshAt_ = 0;
   QueueHandle_t queue_=nullptr,proofQueue_=nullptr,speechQueue_=nullptr;
 #ifdef XUNA_NET
   // Wi-Fi setup (DC-2): 7a6e0011 write-only frames, 7a6e0012 network projection.
@@ -149,6 +154,7 @@ class BleManager {
 #endif
       const auto value=characteristic->getValue();
       ProofPacket p={};p.size=value.size();p.session=owner_.session_.load();
+      if(p.size>sizeof(p.bytes))p.size=sizeof(p.bytes)+1; // oversized → ProofService rejects InvalidRequest
       for(size_t i=0;i<value.size()&&i<sizeof(p.bytes);++i)p.bytes[i]=value[i];
       xQueueSend(owner_.proofQueue_,&p,0);  // full → dropped; app re-requests
     }
@@ -352,7 +358,7 @@ class BleManager {
     const auto session=session_.load();
     const bool sessionChanged=session!=seenSession_;
     if(sessionChanged){
-      adapter.onSession();proof_.reset();publishProof(signer);seenSession_=session;
+      adapter.onSession();proof_.reset();proofPromptPending_=false;publishProof(signer);seenSession_=session;
 #if defined(XUNA_HID) && XUNA_HID
       deferredPending_=false;
 #endif
@@ -483,7 +489,15 @@ class BleManager {
 #endif
     ProofPacket proofRequest;
     if(xQueueReceive(proofQueue_,&proofRequest,0)==pdTRUE&&proofRequest.session==session&&connected_&&
-       proof_.accept(proofRequest.bytes,proofRequest.size)){traffic_=true;publishProof(signer);}
+       proof_.accept(proofRequest.bytes,proofRequest.size)){
+      traffic_=true;publishProof(signer);
+      if(proof_.status()==ProofStatus::AwaitingConfirm){
+        proofPromptPending_=true;proofAwaitingSince_=now;proofBubbleRefreshAt_=now;
+        Serial.printf("device_proof awaiting_confirm code=%s\n",proof_.pendingShortCode());
+      } else {
+        proofPromptPending_=false;
+      }
+    }
     if(proof_.status()==ProofStatus::Pending){
       traffic_=true;
       const uint32_t started=micros();
@@ -504,6 +518,86 @@ class BleManager {
     return interacted;
   }
   bool hadTraffic() const {return traffic_;}
+  bool proofAwaitingConfirm() const {return proof_.status()==ProofStatus::AwaitingConfirm;}
+  struct ProofUiAction {
+    bool wake=false;
+    bool closeCard=false;
+    bool showSpeech=false;
+    bool clearSpeech=false;
+    bool sparkle=false;
+    bool consumed=false;
+    char speech[96]={};
+  };
+  static void formatCosignPrompt(char* out,size_t cap,const char* code) {
+    std::snprintf(out,cap,"Đồng ký: %.3s %.3s · GPIO0 đồng ý · GPIO14 hủy",code,code+3);
+  }
+  ProofUiAction updateProofUi(bool happy,bool idle,bool happyHold,bool idleHold,bool bothHold,
+                              bool buttonsAlreadyConsumed,const IDeviceSigner& signer,uint32_t now) {
+    ProofUiAction ui;
+    if(proof_.status()!=ProofStatus::AwaitingConfirm){
+      proofPromptPending_=false;
+      return ui;
+    }
+    if(proofPromptPending_){
+      proofPromptPending_=false;
+      ui.wake=true;
+      ui.closeCard=true;
+      formatCosignPrompt(ui.speech,sizeof(ui.speech),proof_.pendingShortCode());
+      ui.showSpeech=true;
+      proofBubbleRefreshAt_=now;
+    }
+    if(uint32_t(now-proofAwaitingSince_)>=kProofConfirmTimeoutMs){
+      proof_.rejectApprove();
+      publishProof(signer);
+      ui.showSpeech=false;
+      ui.clearSpeech=true;
+      Serial.println("device_proof confirm=timeout");
+      return ui;
+    }
+    if(!buttonsAlreadyConsumed){
+      const bool anyBtn=happy||idle||happyHold||idleHold||bothHold;
+      if(happy){
+        if(proof_.confirmApprove()){
+          publishProof(signer);
+          ui.consumed=true;
+          ui.sparkle=true;
+          std::snprintf(ui.speech,sizeof(ui.speech),"Đã đồng ký");
+          ui.showSpeech=true;
+          ui.clearSpeech=false;
+          Serial.println("device_proof confirm=approve");
+        }
+        return ui;
+      }
+      if(idle){
+        if(proof_.rejectApprove()){
+          publishProof(signer);
+          ui.consumed=true;
+          std::snprintf(ui.speech,sizeof(ui.speech),"Đã từ chối đồng ký");
+          ui.showSpeech=true;
+          ui.clearSpeech=false;
+          Serial.println("device_proof confirm=reject");
+        }
+        return ui;
+      }
+      if(bothHold){
+        proof_.rejectApprove();
+        publishProof(signer);
+        ui.showSpeech=false;
+        ui.clearSpeech=true;
+        Serial.println("device_proof confirm=preempt_both");
+        return ui;
+      }
+      if(anyBtn){
+        ui.consumed=true;
+      }
+    }
+    if(!ui.showSpeech&&!ui.clearSpeech&&uint32_t(now-proofBubbleRefreshAt_)>=kProofBubbleRefreshMs){
+      formatCosignPrompt(ui.speech,sizeof(ui.speech),proof_.pendingShortCode());
+      ui.showSpeech=true;
+      proofBubbleRefreshAt_=now;
+    }
+    return ui;
+  }
   // 0 nothing new, 1 show `text`, 2 clear; each text is handed over once.
   uint8_t takeSpeech(const char*& text) {
     const uint8_t pending=speechPending_;speechPending_=0;text=speech_.text();return pending;
@@ -545,7 +639,10 @@ class BleManager {
                                  bool buttonsAlreadyConsumed,uint32_t now) {
     auto ui=hid_.update(inEgg,qrCardOpen,currentDay,happy,idle,happyHold,idleHold,bothHold,
                         buttonsAlreadyConsumed,now,session_,connected_,central_);
-    if(ui.remoteStop)remoteEvent(1,now);
+    if(ui.remoteStop){
+      if(proof_.status()==ProofStatus::AwaitingConfirm){proof_.rejectApprove();}
+      remoteEvent(1,now);
+    }
     if(ui.remoteWorkflowSlot==1)remoteEvent(2,now);
     else if(ui.remoteWorkflowSlot==2)remoteEvent(3,now);
     if(ui.approvalDecision!=0)remoteEvent(ui.approvalDecision,now);
