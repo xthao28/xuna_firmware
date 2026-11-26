@@ -84,6 +84,102 @@ void not_ready_and_failure_expose_no_signature(){
   TEST_ASSERT_EQUAL(ProofStatus::Failed,service.status());service.encode(signer,out);
   for(size_t i=77;i<141;++i)TEST_ASSERT_EQUAL_UINT8(0,out[i]);
 }
+static void approveRequest(uint8_t b[72],uint32_t id,const uint8_t target[32]){
+  std::memset(b,0,72);b[0]=1;b[1]=72;b[2]=uint8_t(ProofPurpose::Approve);
+  IdentityRecord::put32(b+4,id);
+  for(unsigned i=0;i<32;++i)b[8+i]=uint8_t(i);
+  std::memcpy(b+40,target,32);
+}
+// Golden vectors matched in backend test_device_proof.py and mobile pet_cosign_p3_test.dart (ADR-0020).
+void golden_approve_and_stop_match_backend_and_mobile(){
+  uint8_t nonce[32],target[32];
+  for(unsigned i=0;i<32;++i){nonce[i]=uint8_t(i);target[i]=uint8_t(0x80+i);}
+  char code[7];
+  DeviceProof::cosignShortCode(nonce,target,code);
+  TEST_ASSERT_EQUAL_STRING("334494",code);
+  uint8_t payload[DeviceProof::kApprovePayloadSize],m[DeviceProof::kMessageSize];
+  DeviceProof::approvePayload(target,code,payload);
+  DeviceProof::message(nonce,kPet,ProofPurpose::Approve,38,payload,sizeof(payload),m);
+  expectHash("367e8f3fb08f754f0895e36ec00dcbc42fd2b23c02306b6ad9cadaeffb0061e4",m,sizeof(m));
+  DeviceProof::message(nonce,kPet,ProofPurpose::Stop,38,
+                       DeviceProof::stopPayload(),DeviceProof::kStopPayloadSize,m);
+  expectHash("d830a3e9a593634051a0a3420dfdebf1a048058a392b49849c3d1ea39a59a021",m,sizeof(m));
+}
+void approve_proof_blocks_blind_signing_until_button_confirm(){
+  ProofService service;FakeSigner signer;const IdentityRecord id=identity();
+  uint8_t target[32],req[72],out[141];
+  for(unsigned i=0;i<32;++i)target[i]=uint8_t(0x80+i);
+  approveRequest(req,11,target);
+  TEST_ASSERT_TRUE(service.accept(req,72));
+  TEST_ASSERT_EQUAL(ProofStatus::AwaitingConfirm,service.status());
+  TEST_ASSERT_EQUAL_STRING("334494",service.pendingShortCode());
+  // Anti-blind-signing invariant: poll MUST NOT sign before physical button confirmation.
+  TEST_ASSERT_FALSE(service.poll(&id,38,signer));
+  TEST_ASSERT_EQUAL(0,signer.calls);
+  // While awaiting confirmation, a second BLE request must be refused.
+  TEST_ASSERT_FALSE(service.accept(req,72));
+  service.encode(signer,out);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofStatus::AwaitingConfirm),out[3]);
+  for(size_t i=77;i<141;++i)TEST_ASSERT_EQUAL_UINT8(0,out[i]);
+  // Owner matches "334494" on pet screen and presses GPIO0 -> signs exact Approve digest.
+  TEST_ASSERT_TRUE(service.confirmApprove());
+  TEST_ASSERT_EQUAL(ProofStatus::Pending,service.status());
+  TEST_ASSERT_TRUE(service.poll(&id,38,signer));
+  TEST_ASSERT_EQUAL(ProofStatus::Ok,service.status());
+  TEST_ASSERT_EQUAL(1,signer.calls);
+  char digestHex[65];hex(signer.lastDigest,32,digestHex);
+  TEST_ASSERT_EQUAL_STRING("367e8f3fb08f754f0895e36ec00dcbc42fd2b23c02306b6ad9cadaeffb0061e4",digestHex);
+  service.encode(signer,out);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofPurpose::Approve),out[2]);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofStatus::Ok),out[3]);
+  TEST_ASSERT_EQUAL_UINT8(0xa0,out[77]);
+}
+void approve_reject_and_bad_sizes_never_sign(){
+  ProofService service;FakeSigner signer;const IdentityRecord id=identity();
+  uint8_t target[32],req72[72],req40[40],out[141];
+  for(unsigned i=0;i<32;++i)target[i]=uint8_t(0x80+i);
+  // 40-byte Approve request (missing target hash) fails closed.
+  request(req40,uint8_t(ProofPurpose::Approve),12);
+  TEST_ASSERT_TRUE(service.accept(req40,40));
+  TEST_ASSERT_EQUAL(ProofStatus::InvalidRequest,service.status());
+  // 72-byte Bind request fails closed.
+  approveRequest(req72,13,target);req72[2]=uint8_t(ProofPurpose::Bind);
+  TEST_ASSERT_TRUE(service.accept(req72,72));
+  TEST_ASSERT_EQUAL(ProofStatus::InvalidRequest,service.status());
+  // Reject button cancels without signing.
+  approveRequest(req72,14,target);
+  TEST_ASSERT_TRUE(service.accept(req72,72));
+  TEST_ASSERT_TRUE(service.rejectApprove());
+  TEST_ASSERT_EQUAL(ProofStatus::Rejected,service.status());
+  TEST_ASSERT_EQUAL_STRING("",service.pendingShortCode());
+  TEST_ASSERT_FALSE(service.poll(&id,38,signer));
+  service.encode(signer,out);
+  for(size_t i=77;i<141;++i)TEST_ASSERT_EQUAL_UINT8(0,out[i]);
+  TEST_ASSERT_EQUAL(0,signer.calls);
+}
+void stop_proof_signs_immediately_and_preempts_awaiting_confirm(){
+  ProofService service;FakeSigner signer;const IdentityRecord id=identity();
+  uint8_t target[32],req72[72],nonce[32],out[141];
+  for(unsigned i=0;i<32;++i){nonce[i]=uint8_t(i);target[i]=uint8_t(0x80+i);}
+  approveRequest(req72,15,target);
+  TEST_ASSERT_TRUE(service.accept(req72,72));
+  TEST_ASSERT_EQUAL(ProofStatus::AwaitingConfirm,service.status());
+  // Physical board E-Stop preempts pending approval immediately.
+  TEST_ASSERT_TRUE(service.requestLocalStop(16,nonce));
+  TEST_ASSERT_EQUAL(ProofStatus::Pending,service.status());
+  TEST_ASSERT_TRUE(service.poll(&id,38,signer));
+  TEST_ASSERT_EQUAL(ProofStatus::Ok,service.status());
+  TEST_ASSERT_EQUAL(1,signer.calls);
+  char digestHex[65];hex(signer.lastDigest,32,digestHex);
+  TEST_ASSERT_EQUAL_STRING("d830a3e9a593634051a0a3420dfdebf1a048058a392b49849c3d1ea39a59a021",digestHex);
+  service.encode(signer,out);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofPurpose::Stop),out[2]);
+  TEST_ASSERT_EQUAL_UINT8(uint8_t(ProofStatus::Ok),out[3]);
+}
 void setUp(){} void tearDown(){}
 int main(){UNITY_BEGIN();RUN_TEST(sha256_vectors);RUN_TEST(golden_message_matches_backend);RUN_TEST(bind_proof_signs_own_key);
-RUN_TEST(rejects_bad_requests_without_signing);RUN_TEST(not_ready_and_failure_expose_no_signature);return UNITY_END();}
+RUN_TEST(rejects_bad_requests_without_signing);RUN_TEST(not_ready_and_failure_expose_no_signature);
+RUN_TEST(golden_approve_and_stop_match_backend_and_mobile);
+RUN_TEST(approve_proof_blocks_blind_signing_until_button_confirm);
+RUN_TEST(approve_reject_and_bad_sizes_never_sign);
+RUN_TEST(stop_proof_signs_immediately_and_preempts_awaiting_confirm);return UNITY_END();}
