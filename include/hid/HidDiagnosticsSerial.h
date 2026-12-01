@@ -58,8 +58,13 @@ public:
     }
   }
 
+  void setSerialEnabled(bool enabled) { serialEnabled_ = enabled; }
+  bool serialEnabled() const { return serialEnabled_; }
+
   template <typename CommandFn>
   void serviceSerial(uint32_t nowMs, HidUiAction &ui, CommandFn onLine) {
+    if (!serialEnabled_)
+      return;
     while (Serial.available() > 0) {
       const int ch = Serial.read();
       if (ch < 0)
@@ -84,6 +89,7 @@ private:
   uint32_t lastDiagMs_ = 0;
   char cmdBuf_[64] = {};
   size_t cmdLen_ = 0;
+  bool serialEnabled_ = true;
 };
 
 template <typename SendKeyFn>

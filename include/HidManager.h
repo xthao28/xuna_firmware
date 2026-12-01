@@ -162,6 +162,7 @@ public:
   void recordLoopGap(uint32_t us) { diag_.recordLoopGap(us); }
   void recordRender(uint32_t us) { diag_.recordRender(us); }
   void recordBleCmdResult(uint8_t res) { diag_.recordBleCmdResult(res); }
+  void setSerialDiagEnabled(bool enabled) { diag_.setSerialEnabled(enabled); }
 
   bool sendKey(hid::ConsumerKey key, uint32_t nowMs) {
 #if defined(XUNA_AMS) && XUNA_AMS

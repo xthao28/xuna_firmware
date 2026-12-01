@@ -3,8 +3,10 @@
 #include "DeviceKey.h"
 #include "DisplayManager.h"
 #include "InputManager.h"
+#include "LoopDisplayBridge.h"
 #include "NvsSnapshotStore.h"
 #include "ScenePreference.h"
+#include "usb/UsbSignArduinoAdapter.h"
 #include <Arduino.h>
 #include <cstdio>
 #include <soc/esp32s3/spiram.h>
@@ -68,6 +70,9 @@ bool netReady = false;
 #endif
 bool bleReady = false, lifeReady = false, persistReady = false;
 bool displayReady = false;
+xuna::usb::UsbSignHandler usbSign;
+xuna::usb::UsbSignArduinoHost usbHost(display, animation, pacer, displayReady,
+                                      ble, bleReady);
 uint32_t diagnosticsAt = 0, personaAt = 0;
 uint16_t loggedJournal =
     0; // newest personality journal sequence already logged
@@ -151,11 +156,6 @@ void logTraitShift() {
     Serial.printf("persona_shift seq=%u trait=%u delta=%d reason=%u source=%u "
                   "sessions=%u\n",
                   e.sequence, e.trait, e.delta, e.reason, e.source, e.sessions);
-}
-void logMemory() {
-  Serial.printf("heap_free=%u heap_min=%u psram_heap_total=%u psram_free=%u\n",
-                ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getPsramSize(),
-                ESP.getFreePsram());
 }
 void syncActivityVisual(uint32_t now) {
   const auto intent = adapter.visual();
@@ -245,10 +245,7 @@ void setup() {
     Serial.println();
   }
   adapter.begin(now);
-  loggedJournal = core.personality()
-                      .ledger()
-                      .journal(0)
-                      .sequence; // restored entries are not new
+  loggedJournal = core.personality().ledger().journal(0).sequence;  // restored entries are not new
   Serial.printf(
       "persona_restored bytes=%u sessions=%u evidence=%u journal=%u\n",
       unsigned(core.snapshot().personality.length),
@@ -263,6 +260,7 @@ void setup() {
   localBehavior.activity(now);
   pacer.touch(now);
   bleReady = ble.begin();
+  usbHost.disableHidSerial();
   if (!bleReady)
     Serial.println("ERROR: BLE queue allocation failed");
   if (storageReady) {
@@ -292,7 +290,7 @@ void setup() {
                   netReady ? 1u : 0u, backupReady ? 1u : 0u);
   }
 #endif
-  logMemory();
+  xuna::logMemoryStats();
 #ifdef XUNA_E14
   e14.begin(millis());
 #endif
@@ -331,32 +329,8 @@ void loop() {
   readyIdentity = identity.state() == xuna::IdentityState::Ready
                       ? &identity.record()
                       : nullptr;
-  {
-    uint8_t bright = 0;
-    bool sleepOn = true;
-    bool hasTheme = false;
-    uint8_t themeCode = 0;
-    if (adapter.takeDisplaySettings(bright, sleepOn, hasTheme, themeCode)) {
-      const auto preset = xuna::brightnessPresetFrom(bright);
-      display.setBrightnessPreset(preset);
-      pacer.setSleepEnabled(sleepOn);
-      const bool savedB = scenePreference.saveBrightness(preset);
-      const bool savedS = scenePreference.saveScreenSleep(sleepOn);
-      bool savedT = true;
-      if (hasTheme) {
-        display.setColorThemeCode(themeCode);
-        savedT = scenePreference.saveColorTheme(themeCode);
-      }
-      pacer.touch(now);
-      if (displayReady)
-        display.wake(now, animation.state());
-      Serial.printf(
-          "display_settings brightness=%u screen_sleep=%u theme=%u saved=%u\n",
-          unsigned(static_cast<uint8_t>(preset)), sleepOn ? 1u : 0u,
-          unsigned(display.colorThemeCode()),
-          (savedB && savedS && savedT) ? 1u : 0u);
-    }
-  }
+  xuna::applyPendingDisplaySettings(adapter, display, pacer, scenePreference,
+                                    animation, displayReady, now);
 #ifdef XUNA_NET
   if (bleReady && netReady) {
     xuna::NetOp op = xuna::NetOp::None;
@@ -388,31 +362,8 @@ void loop() {
     ble.publishNet(net.status());
   }
 #endif
-  if (bleReady && displayReady) {
-    const char *said = nullptr;
-    switch (ble.takeSpeech(said)) {
-    case 1:
-      if (display.screenSleeping())
-        display.wake(now, animation.state());
-      display.showSpeech(said, now);
-      pacer.touch(now);
-      break;
-    case 2:
-      display.clearSpeech();
-      pacer.touch(now);
-      break;
-    default:
-      break;
-    }
-    const char *hidSaid = nullptr;
-    if (adapter.takeHidFeedback(hidSaid)) {
-      if (display.screenSleeping())
-        display.wake(now, animation.state());
-      display.showSpeech(hidSaid, now);
-      display.showEffect(xuna::EffectKind::Sparkle, now);
-      pacer.touch(now);
-    }
-  }
+  xuna::applyBleAndHidSpeech(ble, adapter, display, pacer, animation, bleReady,
+                             displayReady, now);
   const auto events = input.update(now);
   // While the screen is asleep or a card is shown, a single button press only
   // wakes/closes it.
@@ -433,6 +384,17 @@ void loop() {
     localBehavior.activity(now);
     pacer.touch(now);
     Serial.println("button: card closed");
+  }
+  {
+    const xuna::usb::UsbSignDeviceContext usbCtx(
+        readyIdentity, adapter.generation(), &deviceKey, &usbHost);
+    if (xuna::usb::stepUsbSignButtons(
+            usbSign, usbCtx, events.happy, events.idle, events.happyHold,
+            events.idleHold, events.bothHold, consumed, now)) {
+      consumed = true;
+      localBehavior.activity(now);
+      pacer.touch(now);
+    }
   }
   if (bleReady) {
     const auto proofUi = ble.updateProofUi(
@@ -607,6 +569,11 @@ void loop() {
             xuna::Expression::spontaneousWaitMs(core.personality())))
       adapter.localSpontaneous(now);
   }
+  {
+    const xuna::usb::UsbSignDeviceContext usbCtx(
+        readyIdentity, adapter.generation(), &deviceKey, &usbHost);
+    xuna::usb::drainUsbSignSerial(usbSign, usbCtx, now);
+  }
   syncActivityVisual(now);
   logActivityChange(now);
   logTraitShift();
@@ -628,10 +595,12 @@ void loop() {
 #if defined(XUNA_HID) && XUNA_HID
     const bool overlay = display.overlayOpen(now) ||
                          ble.hid().overlayKeepAlive() ||
-                         (bleReady && ble.proofAwaitingConfirm());
+                         (bleReady && ble.proofAwaitingConfirm()) ||
+                         usbSign.awaitingConfirm();
 #else
-    const bool overlay =
-        display.overlayOpen(now) || (bleReady && ble.proofAwaitingConfirm());
+    const bool overlay = display.overlayOpen(now) ||
+                         (bleReady && ble.proofAwaitingConfirm()) ||
+                         usbSign.awaitingConfirm();
 #endif
     const bool actionBusy = display.overlayOrActionBusy(now);
     display.setScreenPower(pacer.screenState(now, animation.state(), overlay),
@@ -641,32 +610,8 @@ void loop() {
                            now);
     display.setBackdrop(
         xuna::backdropFor(sceneMode, core.clock().dayPart(core.mono64())));
-    if (readyIdentity) {
-      const auto &g = core.personality().genome();
-      uint8_t domTrait = 0;
-      int16_t maxTrait =
-          xuna::Temperament::effective(g, xuna::TraitId::Curiosity);
-      for (uint8_t t = 1; t < 5; ++t) {
-        const int16_t val =
-            xuna::Temperament::effective(g, static_cast<xuna::TraitId>(t));
-        if (val > maxTrait) {
-          maxTrait = val;
-          domTrait = t;
-        }
-      }
-      display.setEpigeneticTint(
-          xuna::EpigeneticPalette::tintForPet(readyIdentity->petId, domTrait));
-      const auto act = adapter.last().activity;
-      const auto prop =
-          (animation.state() == xuna::PetState::Sleep)
-              ? xuna::RoomPropKind::DreamBubble
-          : (act == xuna::Activity::Playing || act == xuna::Activity::Observing)
-              ? xuna::RoomPropKind::FocusLamp
-          : (animation.state() == xuna::PetState::Happy)
-              ? xuna::RoomPropKind::CoRegHeart
-              : xuna::RoomPropKind::None;
-      display.setRoomProp(prop);
-    }
+    xuna::updateSymbioticRoomVisual(core, adapter, display, animation,
+                                    readyIdentity);
 #if defined(XUNA_E14) || (defined(XUNA_HID) && XUNA_HID)
     const uint32_t drawsBefore = display.draws(), drawStarted = micros();
 #endif
@@ -698,14 +643,16 @@ void loop() {
       input.anyRawPressed(),
       (displayReady && display.overlayOpen(now)) ||
           ble.hid().overlayKeepAlive() ||
-          (bleReady && ble.proofAwaitingConfirm()));
+          (bleReady && ble.proofAwaitingConfirm()) ||
+          usbSign.awaitingConfirm());
 #else
   const uint32_t loopPeriodMs = pacer.loopPeriodMs(
       now, animation.state(),
       displayReady && display.visualBusy(now, animation.state()),
       input.anyRawPressed(),
       (displayReady && display.overlayOpen(now)) ||
-          (bleReady && ble.proofAwaitingConfirm()));
+          (bleReady && ble.proofAwaitingConfirm()) ||
+          usbSign.awaitingConfirm());
 #endif
   if (uint32_t(now - diagnosticsAt) >= xuna::kDiagnosticsMs) {
     Serial.printf("scene=animated state=%s loop_gap_max_us=%u draws=%u "
@@ -727,7 +674,7 @@ void loop() {
                   unsigned(getCpuFrequencyMhz()), unsigned(display.backlight()),
                   unsigned(display.framePeriod()), unsigned(loopPeriodMs));
     logNeeds("needs", now);
-    logMemory();
+    xuna::logMemoryStats();
     diagnosticsAt = now;
     maxLoopGapUs = 0;
     loops = 0;
