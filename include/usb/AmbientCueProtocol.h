@@ -36,7 +36,7 @@ inline bool isValidAmbientCuePayloadFields(const AmbientCuePayload& p) {
     return false;
   }
   if (static_cast<uint8_t>(p.badgeCode) >
-      static_cast<uint8_t>(display::AmbientBadgeCode::TaskBusy)) {
+      static_cast<uint8_t>(display::AmbientBadgeCode::VoiceSpeaking)) {
     return false;
   }
   if ((p.flags & kAmbientFlagsReservedMask) != 0u) return false;

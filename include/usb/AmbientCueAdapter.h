@@ -5,15 +5,20 @@
 #include <cstring>
 #include "AmbientCueProtocol.h"
 #include "UsbSignHandler.h"
+#include "VoiceApprovalCodeProtocol.h"
 
 namespace xuna {
 namespace usb {
 
-// Incremental "XUS1" demultiplexer/adapter for msgType 0x06 (AmbientCue).
-// Routes valid 0x06 cues into RAM-only AmbientOverlay without bloating
-// UsbSignFrameDecoder + UsbSignHandler, and forwards non-0x06 frames intact.
+// Incremental "XUS1" demultiplexer/adapter for msgType 0x06 (AmbientCue)
+// and msgType 0x07 (VoiceApprovalCode). Routes valid frames into RAM-only
+// AmbientOverlay, emits 0x87 ACKs for 0x07, and forwards other frames intact.
 class AmbientCueAdapter {
  public:
+  static constexpr size_t kAdapterBufSize =
+      (kVoiceApprovalFrameSize > kAmbientCueFrameSize) ? kVoiceApprovalFrameSize
+                                                       : kAmbientCueFrameSize;
+
   enum class FeedResult : uint8_t {
     Pending = 0,
     Applied = 1,
@@ -43,7 +48,7 @@ class AmbientCueAdapter {
     if (len_ == kHeaderSize) {
       return handleHeader(signHandler, signCtx, nowMs);
     }
-    if (len_ == kAmbientCueFrameSize) {
+    if (len_ == expectedFrameLen()) {
       return handleCompleteFrame(overlay, nowMs, signHandler, signCtx);
     }
     return FeedResult::Pending;
@@ -116,14 +121,39 @@ class AmbientCueAdapter {
     resyncTail(kHeaderSize, signHandler, signCtx, nowMs);
   }
 
+  static bool isAdapterMsgType(uint8_t ver, uint8_t msgType) {
+    return ver == kProtocolVersion &&
+           (msgType == kAmbientCueMsgType || msgType == kVoiceApprovalMsgType);
+  }
+
+  static uint16_t expectedPayloadLen(uint8_t msgType) {
+    return (msgType == kVoiceApprovalMsgType)
+               ? static_cast<uint16_t>(kVoiceApprovalPayloadSize)
+               : static_cast<uint16_t>(kAmbientCuePayloadSize);
+  }
+
+  size_t expectedFrameLen() const {
+    return (buf_[5] == kVoiceApprovalMsgType) ? kVoiceApprovalFrameSize : kAmbientCueFrameSize;
+  }
+
+  static void emitVoiceAck(VoiceApprovalAckStatus status, const UsbSignDeviceContext* signCtx) {
+    if (!signCtx || !signCtx->host) return;
+    uint8_t ack[kVoiceApprovalAckFrameSize] = {};
+    const size_t n = encodeVoiceApprovalAckFrame(status, ack, sizeof(ack));
+    if (n > 0u) signCtx->host->sendFrame(ack, n);
+  }
+
   FeedResult handleHeader(UsbSignHandler* signHandler, const UsbSignDeviceContext* signCtx,
                           uint32_t nowMs) {
     const uint8_t ver = buf_[4];
     const uint8_t msgType = buf_[5];
     const uint16_t pLen = get16Le(buf_ + 6);
-    if (ver == kProtocolVersion && msgType == kAmbientCueMsgType) {
-      if (pLen == kAmbientCuePayloadSize) return FeedResult::Pending;
+    if (isAdapterMsgType(ver, msgType)) {
+      if (pLen == expectedPayloadLen(msgType)) return FeedResult::Pending;
       ++rejectedCount_;
+      if (msgType == kVoiceApprovalMsgType) {
+        emitVoiceAck(VoiceApprovalAckStatus::Rejected, signCtx);
+      }
       resyncTail(kHeaderSize, signHandler, signCtx, nowMs);
       return FeedResult::Rejected;
     }
@@ -131,9 +161,9 @@ class AmbientCueAdapter {
     return FeedResult::Forwarded;
   }
 
-  FeedResult handleCompleteFrame(display::AmbientOverlay& overlay, uint32_t nowMs,
-                                 UsbSignHandler* signHandler,
-                                 const UsbSignDeviceContext* signCtx) {
+  FeedResult handleCompleteCueFrame(display::AmbientOverlay& overlay, uint32_t nowMs,
+                                    UsbSignHandler* signHandler,
+                                    const UsbSignDeviceContext* signCtx) {
     AmbientCuePayload payload;
     if (decodeAmbientCueFrame(buf_, kAmbientCueFrameSize, payload) &&
         overlay.applyCue(payload.cueType, payload.badgeCode, payload.blink(),
@@ -148,9 +178,45 @@ class AmbientCueAdapter {
     return FeedResult::Rejected;
   }
 
+  FeedResult handleCompleteVoiceApprovalFrame(display::AmbientOverlay& overlay, uint32_t nowMs,
+                                              UsbSignHandler* signHandler,
+                                              const UsbSignDeviceContext* signCtx) {
+    VoiceApprovalCodePayload payload;
+    if (decodeVoiceApprovalFrame(buf_, kVoiceApprovalFrameSize, payload)) {
+      if (payload.action == VoiceApprovalAction::Clear) {
+        overlay.clearVoiceCode();
+        ++acceptedCount_;
+        magicPos_ = 0;
+        len_ = 0;
+        emitVoiceAck(VoiceApprovalAckStatus::Cleared, signCtx);
+        return FeedResult::Applied;
+      }
+      if (overlay.applyVoiceCode(payload.digits, payload.ttlMs, nowMs)) {
+        ++acceptedCount_;
+        magicPos_ = 0;
+        len_ = 0;
+        emitVoiceAck(VoiceApprovalAckStatus::Displayed, signCtx);
+        return FeedResult::Applied;
+      }
+    }
+    ++rejectedCount_;
+    emitVoiceAck(VoiceApprovalAckStatus::Rejected, signCtx);
+    resyncTail(kVoiceApprovalFrameSize, signHandler, signCtx, nowMs);
+    return FeedResult::Rejected;
+  }
+
+  FeedResult handleCompleteFrame(display::AmbientOverlay& overlay, uint32_t nowMs,
+                                 UsbSignHandler* signHandler,
+                                 const UsbSignDeviceContext* signCtx) {
+    if (buf_[5] == kVoiceApprovalMsgType) {
+      return handleCompleteVoiceApprovalFrame(overlay, nowMs, signHandler, signCtx);
+    }
+    return handleCompleteCueFrame(overlay, nowMs, signHandler, signCtx);
+  }
+
   void resyncTail(size_t total, UsbSignHandler* signHandler,
                   const UsbSignDeviceContext* signCtx, uint32_t nowMs) {
-    uint8_t tail[kAmbientCueFrameSize] = {};
+    uint8_t tail[kAdapterBufSize] = {};
     const size_t count = (total > 1u) ? (total - 1u) : 0u;
     if (count > 0u) std::memcpy(tail, buf_ + 1, count);
     magicPos_ = 0;
@@ -164,8 +230,8 @@ class AmbientCueAdapter {
       } else {
         buf_[len_++] = tail[i];
         if (len_ == kHeaderSize) {
-          if (buf_[4] == kProtocolVersion && buf_[5] == kAmbientCueMsgType) {
-            if (get16Le(buf_ + 6) != kAmbientCuePayloadSize) {
+          if (isAdapterMsgType(buf_[4], buf_[5])) {
+            if (get16Le(buf_ + 6) != expectedPayloadLen(buf_[5])) {
               magicPos_ = 0;
               len_ = 0;
             }
@@ -177,7 +243,7 @@ class AmbientCueAdapter {
     }
   }
 
-  uint8_t buf_[kAmbientCueFrameSize] = {};
+  uint8_t buf_[kAdapterBufSize] = {};
   uint16_t forwardRem_ = 0;
   uint8_t len_ = 0;
   uint8_t magicPos_ = 0;

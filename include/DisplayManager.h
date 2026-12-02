@@ -58,7 +58,7 @@ class DisplayManager {
   bool screenSleeping() const {return screenSleeping_;}
   ScreenPowerState screenPower() const {return powerState_;}
   bool overlayOpen(uint32_t now) const {
-    return cardOpen()||speech_.page(now)>=0||drawnSpeechPage_>=0;
+    return cardOpen()||speech_.page(now)>=0||drawnSpeechPage_>=0||voiceCodeWakeHold_;
   }
   // True while a card, speech bubble, Track A variant or reaction effect is
   // active (used by PowerPacer so a backlight fade into Dim does not cancel Dim).
@@ -86,9 +86,17 @@ class DisplayManager {
   // meanwhile. Effects above XUNA's head are hidden while it shows.
   bool showSpeech(const char* text,uint32_t now);
   void clearSpeech(){speech_.clear();}
+  bool canDrawAmbient(const display::AmbientOverlay& ov,uint32_t nowMs,bool cosignBusy){
+    voiceCodeWakeHold_=region_!=nullptr&&ov.voiceCodeActive()&&!cosignBusy&&!cardOpen();
+    if(screenSleeping_&&voiceCodeWakeHold_){
+      wake(nowMs,PetState::Idle);
+    }
+    if(!region_||screenSleeping_||cardOpen())return false;
+    return drawnSpeechPage_<0||ov.voiceCodeActive();
+  }
   void pushAmbientCorner(const display::AmbientOverlay& ov,uint32_t nowMs,bool cosignBusy){
-    if(!region_||screenSleeping_||cardOpen()||drawnSpeechPage_>=0){
-      ambientDrawn_=false;ambientSig_=0;return;
+    if(!canDrawAmbient(ov,nowMs,cosignBusy)){
+      ambientDrawn_=false;ambientSig_=0;ambientSpeechPage_=-1;return;
     }
     static uint16_t buf[display::ambient::kPillW*display::ambient::kPillH];
     if(!ov.shouldRender(cosignBusy)){
@@ -96,19 +104,18 @@ class DisplayManager {
         copyAmbientCornerBg(buf);
         lcd_.pushImage(display::ambient::kDefaultX,display::ambient::kDefaultY,
                        display::ambient::kPillW,display::ambient::kPillH,buf);
-        ambientDrawn_=false;ambientSig_=0;
+        ambientDrawn_=false;ambientSig_=0;ambientSpeechPage_=-1;
       }
       return;
     }
-    const uint8_t sig=static_cast<uint8_t>((uint8_t(ov.cueType())<<4)|
-        (uint8_t(ov.badgeCode())<<1)|(ov.blinkPhaseOn(nowMs)?1u:0u));
-    if(ambientDrawn_&&sig==ambientSig_)return;
+    const uint32_t sig=ov.visualSignature(nowMs);
+    if(ambientDrawn_&&sig==ambientSig_&&ambientSpeechPage_==drawnSpeechPage_)return;
     copyAmbientCornerBg(buf);
     Canvas corner{buf,display::ambient::kPillW,display::ambient::kPillH};
     ov.renderToCanvas(corner,nowMs,cosignBusy,&ui::kFontLabel,0,0);
     lcd_.pushImage(display::ambient::kDefaultX,display::ambient::kDefaultY,
                    display::ambient::kPillW,display::ambient::kPillH,buf);
-    ambientDrawn_=true;ambientSig_=sig;
+    ambientDrawn_=true;ambientSig_=sig;ambientSpeechPage_=drawnSpeechPage_;
   }
   uint32_t draws() const {return draws_;}
   uint32_t maxDrawUs() const {return maxDrawUs_;}
@@ -156,6 +163,8 @@ class DisplayManager {
   ScreenPowerState powerState_=ScreenPowerState::Active;
   bool screenSleeping_=false;
   bool ambientDrawn_=false;
-  uint8_t ambientSig_=0;
+  bool voiceCodeWakeHold_=false;
+  uint32_t ambientSig_=0;
+  int ambientSpeechPage_=-1;
 };
 }
