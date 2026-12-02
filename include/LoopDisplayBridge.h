@@ -7,6 +7,8 @@
 #include "BleManager.h"
 #include "DisplayManager.h"
 #include "ScenePreference.h"
+#include "display/AmbientOverlay.h"
+#include "usb/UsbSignHandler.h"
 
 namespace xuna {
 
@@ -108,6 +110,17 @@ inline void logMemoryStats() {
   Serial.printf("heap_free=%u heap_min=%u psram_heap_total=%u psram_free=%u\n",
                 ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getPsramSize(),
                 ESP.getFreePsram());
+}
+
+// Pushes the RAM-only ambient corner overlay without growing main.cpp::loop CC.
+inline void pushAmbientCornerOverlay(DisplayManager& display,
+                                     const display::AmbientOverlay& overlay,
+                                     const usb::UsbSignHandler& usbSign,
+                                     const BleManager& ble, bool bleReady,
+                                     uint32_t now) {
+  const bool cosignBusy =
+      usbSign.awaitingConfirm() || (bleReady && ble.proofAwaitingConfirm());
+  display.pushAmbientCorner(overlay, now, cosignBusy);
 }
 
 }  // namespace xuna

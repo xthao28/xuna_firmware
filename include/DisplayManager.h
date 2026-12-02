@@ -1,5 +1,8 @@
 #pragma once
 #include <TFT_eSPI.h>
+#include "assets/XunaAnimatedScene.h"
+#include "assets/XunaUiFont.h"
+#include "display/AmbientOverlay.h"
 #include <xuna/visual/PetVisualAnimation.h>
 #include <xuna/visual/DeviceCards.h>
 #include <xuna/visual/SpeechBubble.h>
@@ -83,6 +86,30 @@ class DisplayManager {
   // meanwhile. Effects above XUNA's head are hidden while it shows.
   bool showSpeech(const char* text,uint32_t now);
   void clearSpeech(){speech_.clear();}
+  void pushAmbientCorner(const display::AmbientOverlay& ov,uint32_t nowMs,bool cosignBusy){
+    if(!region_||screenSleeping_||cardOpen()||drawnSpeechPage_>=0){
+      ambientDrawn_=false;ambientSig_=0;return;
+    }
+    static uint16_t buf[display::ambient::kPillW*display::ambient::kPillH];
+    if(!ov.shouldRender(cosignBusy)){
+      if(ambientDrawn_){
+        copyAmbientCornerBg(buf);
+        lcd_.pushImage(display::ambient::kDefaultX,display::ambient::kDefaultY,
+                       display::ambient::kPillW,display::ambient::kPillH,buf);
+        ambientDrawn_=false;ambientSig_=0;
+      }
+      return;
+    }
+    const uint8_t sig=static_cast<uint8_t>((uint8_t(ov.cueType())<<4)|
+        (uint8_t(ov.badgeCode())<<1)|(ov.blinkPhaseOn(nowMs)?1u:0u));
+    if(ambientDrawn_&&sig==ambientSig_)return;
+    copyAmbientCornerBg(buf);
+    Canvas corner{buf,display::ambient::kPillW,display::ambient::kPillH};
+    ov.renderToCanvas(corner,nowMs,cosignBusy,&ui::kFontLabel,0,0);
+    lcd_.pushImage(display::ambient::kDefaultX,display::ambient::kDefaultY,
+                   display::ambient::kPillW,display::ambient::kPillH,buf);
+    ambientDrawn_=true;ambientSig_=sig;
+  }
   uint32_t draws() const {return draws_;}
   uint32_t maxDrawUs() const {return maxDrawUs_;}
   uint32_t maxSceneUs() const {return maxSceneUs_;}
@@ -94,6 +121,14 @@ class DisplayManager {
   bool ensureCardBuffers();
   void openCard(uint32_t now,uint32_t durationMs);
   void setBacklight(uint8_t level);
+  static void copyAmbientCornerBg(uint16_t* buf){
+    for(int y=0;y<display::ambient::kPillH;++y){
+      const uint16_t* src=scene::kBackground+
+          (display::ambient::kDefaultY+y)*scene::kWidth+display::ambient::kDefaultX;
+      uint16_t* dst=buf+y*display::ambient::kPillW;
+      for(int x=0;x<display::ambient::kPillW;++x)dst[x]=src[x];
+    }
+  }
   TFT_eSPI lcd_;
   uint16_t* region_=nullptr; // allocated once, fixed full sprite canvas
   uint16_t* window_=nullptr; // allocated once, window frame + glass
@@ -120,5 +155,7 @@ class DisplayManager {
   uint8_t backlightHw_=BacklightDimmer::kMax; // driver level after power-up
   ScreenPowerState powerState_=ScreenPowerState::Active;
   bool screenSleeping_=false;
+  bool ambientDrawn_=false;
+  uint8_t ambientSig_=0;
 };
 }

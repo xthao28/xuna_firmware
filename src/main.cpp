@@ -6,6 +6,7 @@
 #include "LoopDisplayBridge.h"
 #include "NvsSnapshotStore.h"
 #include "ScenePreference.h"
+#include "usb/AmbientCueAdapter.h"
 #include "usb/UsbSignArduinoAdapter.h"
 #include <Arduino.h>
 #include <cstdio>
@@ -73,6 +74,8 @@ bool displayReady = false;
 xuna::usb::UsbSignHandler usbSign;
 xuna::usb::UsbSignArduinoHost usbHost(display, animation, pacer, displayReady,
                                       ble, bleReady);
+xuna::display::AmbientOverlay ambientOverlay;
+xuna::usb::AmbientCueAdapter ambientCueAdapter;
 uint32_t diagnosticsAt = 0, personaAt = 0;
 uint16_t loggedJournal =
     0; // newest personality journal sequence already logged
@@ -572,7 +575,9 @@ void loop() {
   {
     const xuna::usb::UsbSignDeviceContext usbCtx(
         readyIdentity, adapter.generation(), &deviceKey, &usbHost);
-    xuna::usb::drainUsbSignSerial(usbSign, usbCtx, now);
+    xuna::usb::drainAmbientAndUsbSignSerial(ambientCueAdapter, ambientOverlay,
+                                            usbSign, usbCtx, now);
+    ambientOverlay.tick(now, static_cast<bool>(Serial));
   }
   syncActivityVisual(now);
   logActivityChange(now);
@@ -616,6 +621,8 @@ void loop() {
     const uint32_t drawsBefore = display.draws(), drawStarted = micros();
 #endif
     display.update(now, animation.state());
+    xuna::pushAmbientCornerOverlay(display, ambientOverlay, usbSign, ble,
+                                   bleReady, now);
 #ifdef XUNA_E14
     if (display.draws() != drawsBefore)
       e14.render(micros() - drawStarted);
